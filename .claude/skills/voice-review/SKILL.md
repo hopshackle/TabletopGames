@@ -1,9 +1,11 @@
 ---
 name: voice-review
-description: "Standing final pass on any non-fiction text Claude writes for James: artifacts, web pages, user documentation, READMEs, reports, release notes, emails, slide text. Removes the tells of machine-written prose ('Claudespeak') and moves the text towards James's own voice, using a growing ledger of his old-to-new corrections. Run it automatically before reporting written work as done, and whenever James asks for a 'voice pass', 'voice review', 'style pass', 'de-Claude this', 'make it sound less AI' or 'make it sound like me'. Also use it to log a correction when James rewrites a sentence Claude wrote. Not for fiction or role-playing material: those have their own skills (style-reviewer, review-pass, deep-style-review). Not for code, apart from user-facing documentation."
+description: "Final pass on any non-fiction text Claude writes for James (docs, artifacts, web pages, reports, emails): removes Claudespeak and applies his ledger of old-to-new corrections."
 ---
 
 # Voice review
+
+**When to use.** Run it automatically before reporting written work as done, and whenever James asks for a "voice pass", "voice review", "style pass", "de-Claude this", "make it sound less AI" or "make it sound like me". Also use it to log a correction when James rewrites a sentence Claude wrote. Not for fiction or role-playing material, which have their own skills (style-reviewer, review-pass, deep-style-review). Not for code, apart from user-facing documentation.
 
 Text Claude writes for James goes through this pass before it is reported as finished. It has two jobs:
 
