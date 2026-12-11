@@ -76,7 +76,7 @@ The ledger records **James's** choices, not the reviewer's. Entries come only fr
 - **A stated preference.** A general rule ("never use 'leverage'", "I prefer numerals") goes in the ledger's **Voice notes**, dated, in his words where possible.
 
 When logging:
-- Quote Old exactly as Claude wrote it, trimmed to the shortest span that shows the fault. New is James's wording, not a paraphrase.
+- Quote Old exactly as Claude wrote it, trimmed to the shortest span that shows the fault. New is James's wording, not a paraphrase, or a rewrite he accepted after flagging the fault (marked as such).
 - File it under the closest category, with the next free ID, the date and a short note on the principle.
 - If three or more entries share a pattern that the tells list doesn't cover, propose a new tell to James in one line. Add it only when he agrees.
 
