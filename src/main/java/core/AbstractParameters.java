@@ -12,6 +12,9 @@ public abstract class AbstractParameters {
 
     // Random seed for this game
     long randomSeed;
+    // If positive, the seed for the game state's redeterminisationRnd, so that the random events agents simulate on
+    // copies of the state are repeatable
+    long redeterminisationSeed = -1;
     // Maximum number of rounds in the game - according to the rules
     // Once this is reached we end the game - and determine winners/losers in the normal way
     protected int maxRounds = -1;
@@ -19,12 +22,10 @@ public abstract class AbstractParameters {
     // If this is reached then we set the GameResult (and player results) to be TIMEOUT
     int timeoutRounds = -1;
 
-    // Player thinking time for the entire game, in milliseconds. Default 90 minutes.
+    // Player thinking time for the entire game
     long thinkingTimeMillis = 90 * 60_000;
     // Increment in seconds, added after a common milestone: action, turn, round. Default 0.
     long incrementActionS = 0, incrementTurnS = 0, incrementRoundS = 0;
-    // Increment in seconds, added after a custom milestone (to be added manually in game implementation). Default 0.
-    long incrementMilestoneS = 0;
 
 
     public AbstractParameters() {
@@ -64,6 +65,14 @@ public abstract class AbstractParameters {
         this.randomSeed = randomSeed;
     }
 
+    public long getRedeterminisationSeed() {
+        return redeterminisationSeed;
+    }
+
+    public void setRedeterminisationSeed(long redeterminisationSeed) {
+        this.redeterminisationSeed = redeterminisationSeed;
+    }
+
     public void setThinkingTimeMillis(long thinkingTimeMillis) {
         this.thinkingTimeMillis = thinkingTimeMillis;
     }
@@ -75,11 +84,6 @@ public abstract class AbstractParameters {
         timeoutRounds = max;
     }
 
-    /**
-     * Retrieve total thinking time for the game, in milliseconds
-     *
-     * @return - thinking time.
-     */
     public long getThinkingTimeMillis() {
         return thinkingTimeMillis;
     }
@@ -112,15 +116,6 @@ public abstract class AbstractParameters {
     }
 
     /**
-     * Retrieve the number of seconds added to a player's timer after a game-specific defined milestone
-     *
-     * @return - milestone increment
-     */
-    public long getIncrementMilestoneS() {
-        return incrementMilestoneS;
-    }
-
-    /**
      * Retrieve the  maximum number of rounds before a game is terminated (According to the rules)
      * This is a valid end to a game, so winners/losers are determined as normal.
      *
@@ -148,13 +143,13 @@ public abstract class AbstractParameters {
     public AbstractParameters copy() {
         AbstractParameters copy = _copy();
         copy.randomSeed = System.currentTimeMillis();
+        copy.redeterminisationSeed = redeterminisationSeed;
         copy.maxRounds = maxRounds;
         copy.timeoutRounds = timeoutRounds;
         copy.thinkingTimeMillis = thinkingTimeMillis;
         copy.incrementActionS = incrementActionS;
         copy.incrementTurnS = incrementTurnS;
         copy.incrementRoundS = incrementRoundS;
-        copy.incrementMilestoneS = incrementMilestoneS;
         return copy;
     }
 
@@ -197,14 +192,13 @@ public abstract class AbstractParameters {
                 incrementActionS == that.incrementActionS &&
                 incrementTurnS == that.incrementTurnS &&
                 incrementRoundS == that.incrementRoundS &&
-                maxRounds == that.maxRounds && timeoutRounds == that.timeoutRounds &&
-                incrementMilestoneS == that.incrementMilestoneS;
-        // equals and hashcode deliberately excludes the random seed
+                maxRounds == that.maxRounds && timeoutRounds == that.timeoutRounds;
+        // equals and hashcode deliberately exclude the random seeds
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(thinkingTimeMillis, incrementActionS, incrementTurnS, incrementRoundS, incrementMilestoneS, maxRounds, timeoutRounds);
+        return Objects.hash(thinkingTimeMillis, incrementActionS, incrementTurnS, incrementRoundS, maxRounds, timeoutRounds);
     }
 
     static public AbstractParameters createFromFile(GameType game, String fileName) {

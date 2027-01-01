@@ -3,8 +3,6 @@ package core;
 import core.actions.AbstractAction;
 import core.actions.ActionSpace;
 import core.actions.SimultaneousAction;
-import core.interfaces.IPlayerDecorator;
-import utilities.ActionTreeNode;
 
 import java.util.*;
 import java.util.stream.IntStream;
@@ -12,8 +10,6 @@ import java.util.stream.IntStream;
 import static core.CoreConstants.GameResult.*;
 
 public abstract class AbstractForwardModel {
-
-    public ActionTreeNode root;
 
     /* Limited access/Final methods */
 
@@ -76,8 +72,28 @@ public abstract class AbstractForwardModel {
         return _computeAvailableActions(gameState);
     }
 
+    /**
+     * Override this method if (and only if) you are implementing multiple action spaces for a game AND we have
+     * simultaneous moves. By default a non-default action space is passed on to _computeAvailableActions(gameState, actionSpace)
+     * (as in IExtendedSequence).
+     */
     protected List<AbstractAction> _computeAvailableActions(AbstractGameState gameState, ActionSpace actionSpace, int activePlayer) {
-        return _computeAvailableActions(gameState, activePlayer);
+        if (actionSpace == null || actionSpace.isDefault())
+            return _computeAvailableActions(gameState, activePlayer);
+        return _computeAvailableActions(gameState, actionSpace);
+    }
+
+    /**
+     * This is applied to every list of actions returned by computeAvailableActions(), whether the actions come from
+     * this forward model or from an IExtendedSequence. The default does nothing; see DecoratedForwardModel.
+     *
+     * @param gameState    - the state the actions were computed for
+     * @param actions      - the available actions
+     * @param activePlayer - the player the actions are for
+     * @return - the actions to make available
+     */
+    protected List<AbstractAction> filterAvailableActions(AbstractGameState gameState, List<AbstractAction> actions, int activePlayer) {
+        return actions;
     }
 
     protected abstract void endPlayerTurn(AbstractGameState state);
@@ -99,23 +115,20 @@ public abstract class AbstractForwardModel {
     }
 
     /**
-     * Picks a random action for the player. The action is returned, not applied: the caller applies it.
+     * Picks a random action for the player, but does not apply it.
      *
      * @param gameState - current game state
      * @param player    - the player for whom a random action is chosen
      */
     protected final AbstractAction takeRandomAction(AbstractGameState gameState, int player) {
         List<AbstractAction> possibleActions = computeAvailableActions(gameState, gameState.coreGameParameters.actionSpace, player);
-        // seeded by tick so that successive replacements differ, without consuming the game's own random stream
-        Random rnd = new Random(gameState.getGameParameters().getRandomSeed() + gameState.getGameTick());
-        return possibleActions.get(rnd.nextInt(possibleActions.size()));
+        return possibleActions.get(gameState.getRnd().nextInt(possibleActions.size()));
     }
 
     /**
-     * Disqualify the player: they lose, whatever happens later in the game.
-     * If this leaves players from only one team, the game ends and they win.
-     * Otherwise the game continues; the disqualified player makes no more decisions, and Game picks random actions
-     * for them whenever the game needs them to act (this keeps the game's own rules and turn order intact).
+     * The player loses, whatever happens later in the game.
+     * If this leaves players from only one team, the game ends and they win. Otherwise the game continues, with random
+     * actions for the disqualified player.
      *
      * @param gameState - current game state
      * @param player    - the player to disqualify
@@ -198,7 +211,7 @@ public abstract class AbstractForwardModel {
         } else {
             retValue = _computeAvailableActions(gameState, activePlayer);
         }
-        return retValue;
+        return filterAvailableActions(gameState, retValue, activePlayer);
     }
 
     /**

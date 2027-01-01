@@ -11,10 +11,13 @@ import games.terraformingmars.rules.effects.PlaceTileEffect;
 import org.junit.Before;
 import org.junit.Test;
 import players.simple.RandomPlayer;
+import utilities.Vector2D;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
+import java.util.Set;
 
 import static org.junit.Assert.*;
 
@@ -73,6 +76,51 @@ public class TMForwardModelTest {
     }
 
     @Test
+    public void advancedAlloysAddsToSteelAndTitaniumValues() {
+        TMCard alloys = allCards().stream().filter(c -> c.getComponentName().equals("Advanced Alloys")).findFirst().orElseThrow();
+        int player = state.getCurrentPlayer();
+        double steel = state.getResourceMapRate(TMTypes.Resource.Steel, TMTypes.Resource.MegaCredit);
+        double titanium = state.getResourceMapRate(TMTypes.Resource.Titanium, TMTypes.Resource.MegaCredit);
+
+        state.getPlayerHands()[player].add(alloys);
+        new PlayCard(player, alloys, false)._execute(state);
+
+        assertEquals(steel + 1, state.getResourceMapRate(TMTypes.Resource.Steel, TMTypes.Resource.MegaCredit), 1e-9);
+        assertEquals(titanium + 1, state.getResourceMapRate(TMTypes.Resource.Titanium, TMTypes.Resource.MegaCredit), 1e-9);
+        // steel still pays only for building cards
+        for (TMGameState.ResourceMapping rm : state.playerResourceMap[player])
+            assertNotNull(rm.from + " should keep its requirement", rm.requirement);
+    }
+
+    @Test
+    public void copyDoesNotUseTheGameRandom() {
+        Game other = GameType.TerraformingMars.createGameInstance(4, 42);
+        other.reset(List.of(new RandomPlayer(), new RandomPlayer(), new RandomPlayer(), new RandomPlayer()));
+
+        state.copy(0);  // shuffles the hidden cards
+        assertEquals(other.getGameState().getRnd().nextLong(), state.getRnd().nextLong());
+    }
+
+    @Test
+    public void executedPayForActionEqualsItsCopy() {
+        state.getPlayerResources()[0].get(TMTypes.Resource.MegaCredit).setValue(20);
+        ModifyPlayerResource inner = new ModifyPlayerResource(0, 1, TMTypes.Resource.Plant, false);
+        inner.setActionCost(TMTypes.Resource.MegaCredit, 5, -1);
+        PayForAction pay = new PayForAction(0, inner);
+        TMGameState before = (TMGameState) state.copy();
+        PayForAction copiedBefore = pay.copy();
+
+        pay.execute(state);  // pays, then executes the inner action, which changes it
+        copiedBefore.execute(before);
+
+        PayForAction copiedAfter = pay.copy();
+        assertEquals(pay, copiedAfter);
+        assertEquals(pay.hashCode(), copiedAfter.hashCode());
+        assertEquals(pay, copiedBefore);
+        assertEquals(pay.hashCode(), copiedBefore.hashCode());
+    }
+
+    @Test
     public void randomGamesRunToCompletionWithCopyableActions() {
         Random rnd = new Random(1);
         for (int g = 0; g < 3; g++) {
@@ -95,5 +143,16 @@ public class TMForwardModelTest {
             }
             assertTrue(gs.getGeneration() > 1);
         }
+    }
+
+    @Test
+    public void neighboursFollowTheOddRowsShiftedRight() {
+        // row 2 is not shifted, so the cells above and below are to the left; row 3 is, so they are to the right
+        assertEquals(Set.of(new Vector2D(5, 2), new Vector2D(3, 2), new Vector2D(3, 1), new Vector2D(4, 1),
+                        new Vector2D(3, 3), new Vector2D(4, 3)),
+                new HashSet<>(PlaceTile.getNeighbours(new Vector2D(4, 2))));
+        assertEquals(Set.of(new Vector2D(5, 3), new Vector2D(3, 3), new Vector2D(4, 2), new Vector2D(5, 2),
+                        new Vector2D(4, 4), new Vector2D(5, 4)),
+                new HashSet<>(PlaceTile.getNeighbours(new Vector2D(4, 3))));
     }
 }

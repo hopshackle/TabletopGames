@@ -3,11 +3,12 @@ package core;
 import core.actions.AbstractAction;
 import core.interfaces.IPlayerDecorator;
 import evaluation.metrics.Event;
-import players.PlayerConstants;
 import players.PlayerParameters;
-import utilities.ElapsedCpuChessTimer;
+import utilities.GameClock;
 
 import java.util.*;
+
+import static players.PlayerConstants.BUDGET_ROUND_SECONDS;
 
 public abstract class AbstractPlayer {
 
@@ -20,10 +21,9 @@ public abstract class AbstractPlayer {
     public PlayerParameters parameters;
     protected List<IPlayerDecorator> decorators;
     protected boolean considerSingletonActions = false;
-    // Thinking time remaining for the game (BUDGET_GAME_SECONDS) or the round (BUDGET_ROUND_SECONDS); otherwise null
-    private ElapsedCpuChessTimer gameTimer;
-    // the round the timer is for, with BUDGET_ROUND_SECONDS
-    private int timerRound = -1;
+    // The thinking time left with BUDGET_GAME_SECONDS or BUDGET_ROUND_SECONDS. It is not enforced; Game has its own clocks
+    private GameClock budgetClock;
+    private int clockRound;  // of the last decision on the clock
 
     public AbstractPlayer(PlayerParameters parameters, String name) {
         this.parameters = parameters != null ? parameters : new PlayerParameters();
@@ -58,31 +58,10 @@ public abstract class AbstractPlayer {
     }
 
     /**
-     * Restores the full budget at the start of a game. Called by Game.reset().
-     * If budgetType is not BUDGET_GAME_SECONDS or BUDGET_ROUND_SECONDS then there is no game timer.
-     */
-    public final void resetGameTimer() {
-        long budgetMillis = parameters.getClockBudgetMillis();
-        gameTimer = budgetMillis >= 0 ? new ElapsedCpuChessTimer(budgetMillis, 0, 0, 0, 0) : null;
-        timerRound = -1;
-    }
-
-    /**
-     * The player's own record of thinking time remaining in the game, or in the round with BUDGET_ROUND_SECONDS
-     * (see remainingTimeMillis()).
-     * This is paused outside _getAction(), so within _getAction() the time spent so far on the current
-     * decision is gameTimer.elapsedMillis().
-     *
-     * @return - the timer, or null if budgetType is not BUDGET_GAME_SECONDS or BUDGET_ROUND_SECONDS
-     */
-    public final ElapsedCpuChessTimer getGameTimer() {
-        return gameTimer;
-    }
-
-    /**
      * First of all this applies any decorators to the list of possible actions.
      * Then we choose one (delegating to the _getAction() implemented by the AbstractPlayer subclass)
      * Then we apply any decorators to the chosen action.
+     * The random number generator of the gameState is left unchanged by this call.
      */
     public final AbstractAction getAction(AbstractGameState gameState, List<AbstractAction> observedActions) {
         for (IPlayerDecorator decorator : decorators) {
@@ -90,21 +69,19 @@ public abstract class AbstractPlayer {
         }
         AbstractAction action = switch (observedActions.size()) {
             case 0 -> throw new AssertionError("No actions available for player " + this);
-            case 1 -> observedActions.get(0);
+            case 1 -> observedActions.getFirst();
             default -> {
-                // we then use our Random for any random choices
+                startBudgetClock(gameState);
+                // we use our Random for any random choices, and then restore the state's own Random so that
+                // subsequent game events (on a rollout, or on the live game state) are not driven by this player
+                Random gameRnd = gameState.rnd;
                 gameState.rnd = this.rnd;
-                if (gameTimer == null && parameters.budgetType.isClock())
-                    resetGameTimer();
-                if (parameters.budgetType == PlayerConstants.BUDGET_ROUND_SECONDS
-                        && gameState.getRoundCounter() != timerRound) {
-                    resetGameTimer();
-                    timerRound = gameState.getRoundCounter();
+                try {
+                    yield _getAction(gameState, observedActions);
+                } finally {
+                    gameState.rnd = gameRnd;
+                    if (budgetClock != null) budgetClock.stop();
                 }
-                if (gameTimer != null) gameTimer.resume();
-                AbstractAction chosen = _getAction(gameState, observedActions);
-                if (gameTimer != null) gameTimer.pause();
-                yield chosen;
             }
         };
         for (IPlayerDecorator decorator : decorators) {
@@ -113,6 +90,33 @@ public abstract class AbstractPlayer {
         return action;
 
 
+    }
+
+    private void startBudgetClock(AbstractGameState gameState) {
+        if (!parameters.budgetType.isClock())
+            return;
+        int round = gameState.getRoundCounter();
+        if (budgetClock == null || (parameters.budgetType == BUDGET_ROUND_SECONDS && round != clockRound))
+            budgetClock = new GameClock(parameters.budget * 1000L);
+        clockRound = round;
+        budgetClock.start();
+    }
+
+    /**
+     * This runs during _getAction(), so a player can use it to decide how long to spend on each decision.
+     *
+     * @return the player's clock, or null if the budget is not a clock (or before the first decision of a game)
+     */
+    public final GameClock getBudgetClock() {
+        return budgetClock;
+    }
+
+    /**
+     * To be called by players that do not use the budget clock
+     */
+    protected final void rejectClockBudget() {
+        if (parameters.budgetType.isClock())
+            throw new IllegalArgumentException(getClass().getSimpleName() + " does not support " + parameters.budgetType + " yet");
     }
 
     /**
@@ -205,6 +209,7 @@ public abstract class AbstractPlayer {
      * @param gameState observation of the initial game state
      */
     public void initializePlayer(AbstractGameState gameState) {
+        budgetClock = null;
         for (IPlayerDecorator decorator : decorators) {
             decorator.initialiseBeforeGame();
         }

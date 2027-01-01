@@ -2,7 +2,7 @@ package players.mcts;
 
 import core.AbstractGameState;
 import core.actions.AbstractAction;
-import utilities.ElapsedCpuChessTimer;
+import utilities.GameClock;
 import utilities.Utils;
 
 import java.io.IOException;
@@ -10,6 +10,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Predicate;
 
 import static players.PlayerConstants.*;
 import static players.mcts.MCTSEnums.SelectionPolicy.SIMPLE;
@@ -19,11 +22,11 @@ import static players.mcts.MCTSEnums.TreePolicy.*;
  * Time management for MCTS, from Baier and Winands, "Time Management for Monte Carlo Tree Search",
  * IEEE TCIAIG 8(3), 2016. Only the domain-independent strategies are implemented.
  * <p>
- * The semi-dynamic strategies set the time for each search from the player's game timer (BUDGET_GAME_SECONDS):
+ * The semi-dynamic strategies set the time for each search from the time left on the player's budget clock:
  * <ul>
  * <li>EXP: the time left divided by the expected number of decisions left (expectedDecisions, or decisionTable
  * for EXP-MOVES)</li>
- * <li>OPEN: EXP times timeFactor; this allocates more thinking time to the opening moves</li>
+ * <li>OPEN: EXP times timeFactor, which gives more time to the opening moves</li>
  * <li>MID: EXP with a bonus that peaks at decision midCentre (midHeight, midWidth)</li>
  * </ul>
  * The dynamic strategies act during the search. BEHIND, UNST and CLOSE continue the search for a multiple of the
@@ -41,38 +44,37 @@ import static players.mcts.MCTSEnums.TreePolicy.*;
  * closeConfidence that it is truly the best, and STOP stops it once we have stopConfidence that it is still ahead
  * after earlyStopP times the remaining iterations.
  * <p>
- * Each allocation is made from the time left on the game timer, so an overrun is made up by later decisions.
- * With BUDGET_SECONDS this calculation is over the game as a whole.
- * With BUDGET_ROUND_SECONDS the timer is for the round, and each round is managed as a game of its own: decisions are
- * counted from the start of the round, and the decision table gives the decisions left in the round.
+ * With BUDGET_GAME_SECONDS the clock is for the whole game. With BUDGET_ROUND_SECONDS it is for the round, and
+ * decisions are counted from the start of the round (so expectedDecisions and decisionTable are for a round).
  * <p>
- * With roundAllocation (and BUDGET_GAME_SECONDS) the allocation has two levels. At the player's first decision in a
- * round, the round is given the time left on the game timer divided by the expected rounds left (expectedRounds, or
- * roundTable), times roundTimeFactor. Each decision is then given the time left in the round's allocation divided by
- * the expected decisions left in the round, as with BUDGET_ROUND_SECONDS. Time a round does not use stays on the game
- * timer, and is shared out over the later rounds.
- * <p>
- * The dynamic strategies will do nothing for any other budget type.
+ * With roundAllocation (and BUDGET_GAME_SECONDS) the game clock is first shared out over the expected rounds left
+ * (expectedRounds, or roundTable), times roundTimeFactor. The round's time is then shared out over its decisions, as
+ * with BUDGET_ROUND_SECONDS. Time not used in a round is shared out over the later rounds.
  */
 public class MCTSTimeManager {
 
     private final MCTSParams params;
     public static final String DEFAULT_TABLE = "default";
     public static final String DEFAULT_TABLE_DIRECTORY = "data/timeManagement";
+    // default tables that we have already warned about, so that there is one warning rather than one per game
+    private static final Set<Path> missingTables = ConcurrentHashMap.newKeySet();
     private double[] decisionTable, roundTable;
-    private ElapsedCpuChessTimer gameTimer;
-    // in the game, or in the round with BUDGET_ROUND_SECONDS or roundAllocation
+    // the player's budget clock
+    private GameClock clock;
+    // decisions searched in the game, or in the round with BUDGET_ROUND_SECONDS or roundAllocation
     private int decisionsMade;
-    private int round;  // of the last decision
+    private int round = -1;  // of the last decision (only if byRound())
     // roundAllocation: the time allocated to the current round, and the game clock at its start (milliseconds)
-    private long roundBudget, clockAtRoundStart;
+    private long plannedRoundMillis, remainingMillisAtRoundStart;
     // moving average of the time charged to a decision outside its search (milliseconds)
     private double overheadMillis;
 
+    // BEHIND, UNST and CLOSE, in the order they are tried
+    private final List<ExtensionRule> extensionRules;
+
     // Statistics on the current (or last) decision
-    private long plannedBudget;
-    private long clockAtStart;
-    private int behindDone, unstableDone, closeDone;
+    private long plannedMillis;  // before any extension
+    private long remainingMillisAtStart;  // on the clock when the decision started
     private boolean stoppedEarly;
 
     public MCTSTimeManager(MCTSParams params) {
@@ -82,6 +84,10 @@ public class MCTSTimeManager {
             decisionTable = loadDecisionTable(params.decisionTable);
         if (!params.roundTable.isEmpty() && !params.roundTable.equals(DEFAULT_TABLE))
             roundTable = loadDecisionTable(params.roundTable);
+        extensionRules = List.of(
+                new ExtensionRule(params.behindLoops, params.behindFactor, root -> winRate(root) < params.behindThreshold),
+                new ExtensionRule(params.unstableLoops, params.unstableFactor, this::isUnstable),
+                new ExtensionRule(params.closeLoops, params.closeFactor, this::isClose));
     }
 
     private static void validate(MCTSParams params) {
@@ -93,6 +99,10 @@ public class MCTSTimeManager {
                 || params.treePolicy == RegretMatching || params.treePolicy == NoAveragingRM))
             throw new IllegalArgumentException("STOP and CLOSE need the most-visited (ROBUST) or highest-valued " +
                     "(SIMPLE) action to be played: use a treePolicy that is not EXP3 or regret matching");
+        if (params.commonRandomNumbers && (params.earlyStopP > 0.0 || params.closeLoops > 0))
+            throw new IllegalArgumentException("STOP (earlyStopP) and CLOSE (closeLoops) cannot be used with " +
+                    "commonRandomNumbers: they test the current statistics of each action, but the action played is " +
+                    "chosen from the values after the last complete batch");
         if (!(params.stopConfidence > 0.0 && params.stopConfidence < 1.0
                 && params.closeConfidence > 0.0 && params.closeConfidence < 1.0))
             throw new IllegalArgumentException("stopConfidence and closeConfidence must be between 0 and 1");
@@ -118,24 +128,28 @@ public class MCTSTimeManager {
         }
     }
 
-    /**
-     * Called at the start of each game.
-     */
     public void newGame(AbstractGameState state) {
         decisionsMade = 0;
         round = -1;
         // The tables for the game and player count, if there are any; otherwise expectedDecisions and expectedRounds
         // are used
         if (params.decisionTable.equals(DEFAULT_TABLE))
-            decisionTable = defaultTable(state, byRound() ? "_round" : "");
-        if (params.roundTable.equals(DEFAULT_TABLE))
-            roundTable = defaultTable(state, "_rounds");
+            decisionTable = defaultTable(state, byRound() ? "_round" : "",
+                    "decisionTable", "expectedDecisions = " + params.expectedDecisions);
+        if (params.roundAllocation && params.roundTable.equals(DEFAULT_TABLE))
+            roundTable = defaultTable(state, "_rounds",
+                    "roundTable", "expectedRounds = " + params.expectedRounds);
     }
 
-    private static double[] defaultTable(AbstractGameState state, String suffix) {
+    private static double[] defaultTable(AbstractGameState state, String suffix, String parameter, String fallback) {
         Path file = Path.of(DEFAULT_TABLE_DIRECTORY,
                 state.getGameType().name() + "_" + state.getNPlayers() + "p" + suffix + ".txt");
-        return Files.exists(file) ? loadDecisionTable(file.toString()) : null;
+        if (Files.exists(file))
+            return loadDecisionTable(file.toString());
+        if (missingTables.add(file))
+            System.out.printf("Warning: no time management table %s, so using %s (set %s to \"\" to use this " +
+                    "without a warning)%n", file, fallback, parameter);
+        return null;
     }
 
     /**
@@ -145,10 +159,6 @@ public class MCTSTimeManager {
         return params.budgetType == BUDGET_ROUND_SECONDS || params.roundAllocation;
     }
 
-    /**
-     * @return the number of decisions searched so far in this game (or round, with BUDGET_ROUND_SECONDS or
-     * roundAllocation)
-     */
     public int decisionsMade() {
         return decisionsMade;
     }
@@ -187,53 +197,49 @@ public class MCTSTimeManager {
         return later;
     }
 
-    /**
-     * The expected number of own decisions in a round (for roundAllocation)
-     */
     private double decisionsPerRound() {
         return decisionTable == null ? params.expectedDecisions : decisionTable[0];
     }
 
     /**
-     * Called before each search.
+     * Sets plannedMillis() for the search
      *
-     * @param timer - the player's game timer. It is running, and elapsedMillis() is the time spent on this
-     *              decision so far.
+     * @param clock - the player's budget clock, which must be running
      */
-    public void startDecision(AbstractGameState state, ElapsedCpuChessTimer timer) {
-        if (timer == null)
-            throw new AssertionError(params.budgetType + " needs a game timer");
-        gameTimer = timer;
+    public void startDecision(AbstractGameState state, GameClock clock) {
+        if (clock == null || !clock.isRunning())
+            throw new IllegalStateException("The budget clock is not running: use getAction(), not _getAction()");
+        this.clock = clock;
+        remainingMillisAtStart = clock.remainingMillis() + clock.elapsedMillis();
         if (byRound() && state.getRoundCounter() != round) {
             round = state.getRoundCounter();
             decisionsMade = 0;
             if (params.roundAllocation) {
-                clockAtRoundStart = gameTimer.remainingTimeMillis() - gameTimer.elapsedMillis();
-                roundBudget = allocateRound(clockAtRoundStart);
+                remainingMillisAtRoundStart = remainingMillisAtStart;
+                plannedRoundMillis = allocateRound(remainingMillisAtRoundStart);
             }
         }
-        behindDone = unstableDone = closeDone = 0;
+        extensionRules.forEach(rule -> rule.used = 0);
         stoppedEarly = false;
-        clockAtStart = gameTimer.remainingTimeMillis();
-        plannedBudget = allocate(clockAtStart - gameTimer.elapsedMillis());
+        plannedMillis = allocate(remainingMillisAtStart);
     }
 
     /**
-     * The semi-dynamic strategies (EXP, OPEN and MID).
+     * The semi-dynamic strategies (EXP, OPEN and MID)
      *
-     * @param remainingMillis - the time left on the game clock
+     * @param remainingMillis - the time left on the clock
      * @return the search time in milliseconds
      */
     long allocate(long remainingMillis) {
         long available = availableMillis(remainingMillis);
         double share;
         if (params.roundAllocation)
-            share = Math.max(0, roundBudget - (clockAtRoundStart - remainingMillis)) / expectedRemainingDecisions();
+            share = Math.max(0, plannedRoundMillis - (remainingMillisAtRoundStart - remainingMillis)) / expectedRemainingDecisions();
         else
             share = available / expectedRemainingDecisions();
         share *= params.timeFactor;
         if (params.midHeight != 0.0) {
-            // (1 + a.exp(-(x - b)^2 / 2c^2)), where x is 1 for the first decision of the game (or round)
+            // MID, where x is 1 for the first decision of the game (or round)
             double x = decisionsMade + 1;
             share *= 1.0 + params.midHeight * Math.exp(-Math.pow(x - params.midCentre, 2)
                     / (2.0 * params.midWidth * params.midWidth));
@@ -245,7 +251,7 @@ public class MCTSTimeManager {
     }
 
     /**
-     * The first level of roundAllocation: the time for the round that starts now.
+     * The time for the round that starts now (for roundAllocation)
      *
      * @param remainingMillis - the time left on the game clock
      */
@@ -268,60 +274,39 @@ public class MCTSTimeManager {
     }
 
     /**
-     * @return the time for the planned search in milliseconds, less the time already spent on the decision (which
-     * is on the game timer)
+     * The STOP strategy
      */
-    public long searchBudget() {
-        return Math.max(0, plannedBudget - gameTimer.elapsedMillis());
-    }
-
-    /**
-     * Equation 9 of Baier and Winands: the second-most-visited action cannot catch up with the most-visited one in
-     * earlyStopP times the remaining iterations. With earlyStopP = 1 this never changes the action chosen.
-     * With SIMPLE, the highest-valued action stays ahead in earlyStopP times the remaining iterations, with
-     * stopConfidence.
-     */
-    public boolean bestActionSettled(SingleTreeNode root, double remainingIterations) {
+    public boolean shouldStopEarly(SingleTreeNode root, double remainingIterations) {
         SingleTreeNode decisionRoot = root.decisionRoot();
-        List<AbstractAction> actions = rootActions(decisionRoot);
+        double horizon = params.earlyStopP * remainingIterations;
         if (params.selectionPolicy == SIMPLE) {
-            stoppedEarly = leaderSettled(decisionRoot, actions, params.earlyStopP * remainingIterations,
-                    params.stopConfidence);
+            stoppedEarly = leaderSettled(decisionRoot, horizon, params.stopConfidence);
         } else {
-            int[] topTwo = topTwoVisits(decisionRoot, actions);
-            stoppedEarly = topTwo[0] - topTwo[1] > params.earlyStopP * remainingIterations;
+            // Equation 9 of Baier and Winands. With earlyStopP = 1 this never changes the action chosen
+            int[] topTwo = rootStats(decisionRoot).topTwoVisits(rootActions(decisionRoot));
+            stoppedEarly = topTwo[0] - topTwo[1] > horizon;
         }
         return stoppedEarly;
     }
 
     /**
-     * BEHIND, UNST and CLOSE, checked each time the search budget is used up.
+     * The BEHIND, UNST and CLOSE strategies
      *
      * @return the time of the extension in milliseconds, or 0 for none
      */
-    public long extension(SingleTreeNode root) {
+    public long extendSearch(SingleTreeNode root) {
         SingleTreeNode decisionRoot = root.decisionRoot();
         List<AbstractAction> actions = rootActions(decisionRoot);
-        AbstractAction mostVisited = mostVisited(decisionRoot, actions);
-        if (mostVisited == null || actions.size() < 2)
+        if (actions.size() < 2 || rootStats(decisionRoot).mostVisited(actions) == null)
             return 0;
-        double factor;
-        if (behindDone < params.behindLoops && winRate(decisionRoot, decisionRoot.bestAction()) < params.behindThreshold) {
-            behindDone++;
-            factor = params.behindFactor;
-        } else if (unstableDone < params.unstableLoops && !mostVisited.equals(highestValued(decisionRoot, actions))) {
-            unstableDone++;
-            factor = params.unstableFactor;
-        } else if (closeDone < params.closeLoops && isClose(decisionRoot, actions)) {
-            closeDone++;
-            factor = params.closeFactor;
-        } else {
-            return 0;
+        for (ExtensionRule rule : extensionRules) {
+            if (rule.applies(decisionRoot)) {
+                rule.used++;
+                long extension = (long) Math.min(rule.factor * plannedMillis, availableMillis(clock.remainingMillis()));
+                return extension < params.minMoveTimeMS ? 0 : extension;
+            }
         }
-        long budget = (long) (factor * plannedBudget);
-        long available = availableMillis(gameTimer.remainingTimeMillis() - gameTimer.elapsedMillis());
-        budget = Math.min(budget, available);
-        return budget < params.minMoveTimeMS ? 0 : budget;
+        return 0;
     }
 
     /**
@@ -331,109 +316,62 @@ public class MCTSTimeManager {
         return root.actionsToConsider(root.getActionsFromOpenLoopState());
     }
 
-    /**
-     * Unlike bestAction(), this is the most-visited action whatever the selection policy, with no noise to break
-     * ties, as UNST compares it with the highest-valued action
-     *
-     * @return the most-visited of the actions (the first of any tied), or null if none has been visited
-     */
-    static AbstractAction mostVisited(SingleTreeNode root, List<AbstractAction> actions) {
-        AbstractAction best = null;
-        int bestVisits = 0;
-        for (AbstractAction action : actions) {
-            int visits = root.actionVisits(action);
-            if (visits > bestVisits) {
-                bestVisits = visits;
-                best = action;
-            }
-        }
-        return best;
+    private static PlayerDecisionStats rootStats(SingleTreeNode root) {
+        return root.statsFor(root.decisionPlayer);
+    }
+
+    private boolean isUnstable(SingleTreeNode root) {
+        // this uses the most-visited action for SIMPLE as well as ROBUST
+        List<AbstractAction> actions = rootActions(root);
+        return !rootStats(root).mostVisited(actions).equals(rootStats(root).highestValued(actions));
+    }
+
+    private boolean isClose(SingleTreeNode root) {
+        if (params.selectionPolicy == SIMPLE)
+            return !leaderSettled(root, Double.POSITIVE_INFINITY, params.closeConfidence);
+        int[] topTwo = rootStats(root).topTwoVisits(rootActions(root));
+        return topTwo[0] - topTwo[1] < params.closeThreshold * topTwo[0];
     }
 
     /**
-     * @return the visit counts of the most-visited and second-most-visited of the actions (0 if there are none)
+     * The mean value of the action that would be played now, rescaled to [0, 1] (or NaN if it has not been visited).
+     * So with rewards of -1, 0 and 1 a draw counts as half a win.
      */
-    static int[] topTwoVisits(SingleTreeNode root, List<AbstractAction> actions) {
-        int first = 0, second = 0;
-        for (AbstractAction action : actions) {
-            int visits = root.actionVisits(action);
-            if (visits > first) {
-                second = first;
-                first = visits;
-            } else if (visits > second) {
-                second = visits;
-            }
-        }
-        return new int[]{first, second};
-    }
-
-    /**
-     * @return the mean value to the decision player of the action, or NaN if it has not been visited
-     */
-    static double meanValue(SingleTreeNode root, AbstractAction action) {
-        ActionStats stats = root.getActionStats(action);
+    private double winRate(SingleTreeNode root) {
+        ActionStats stats = root.getActionStats(root.bestAction());
         if (stats == null || stats.nVisits == 0)
             return Double.NaN;
-        return stats.totValue[root.decisionPlayer] / stats.nVisits;
-    }
-
-    /**
-     * The mean value of the action rescaled to [0, 1], so with rewards of -1, 0 and 1 a draw counts as half a win
-     */
-    double winRate(SingleTreeNode root, AbstractAction action) {
         // the range of rewards seen in the search (as used to normalise UCB), or else the heuristic's range
         double min = root.lowReward, max = root.highReward;
         if (!(max > min)) {
             min = params.heuristic.minValue();
             max = params.heuristic.maxValue();
         }
-        return (meanValue(root, action) - min) / (max - min);
-    }
-
-    static AbstractAction highestValued(SingleTreeNode root, List<AbstractAction> actions) {
-        AbstractAction best = null;
-        double bestValue = Double.NEGATIVE_INFINITY;
-        for (AbstractAction action : actions) {
-            double value = meanValue(root, action);
-            if (value > bestValue) {
-                bestValue = value;
-                best = action;
-            }
-        }
-        return best;
-    }
-
-    private boolean isClose(SingleTreeNode root, List<AbstractAction> actions) {
-        if (params.selectionPolicy == SIMPLE)
-            return !leaderSettled(root, actions, Double.POSITIVE_INFINITY, params.closeConfidence);
-        int[] topTwo = topTwoVisits(root, actions);
-        return topTwo[0] - topTwo[1] < params.closeThreshold * topTwo[0];
+        return (stats.valueOf(root.decisionPlayer) - min) / (max - min);
     }
 
     /**
-     * For SIMPLE: whether the highest-valued action stays ahead of every other visited action after horizon more
-     * iterations, with the given confidence (1 - alpha). Each action is projected to keep its share of the visits.
-     * With an infinite horizon this is the confidence that the highest-valued action is truly the best.
-     * <p>
-     * Each other action is compared with a z-test on the difference of the means, with the Sidak correction for
-     * the number of comparisons. Unvisited actions are not considered. A difference with no variance (for example
-     * between two actions with one visit each) is settled if the highest-valued action is strictly ahead.
+     * Whether we have the given confidence that the highest-valued action will still be ahead of every other visited
+     * action after horizon more iterations. With an infinite horizon this is the confidence that it is truly the best.
      */
-    static boolean leaderSettled(SingleTreeNode root, List<AbstractAction> actions, double horizon,
-                                 double confidence) {
-        List<AbstractAction> visited = actions.stream().filter(a -> root.actionVisits(a) > 0).toList();
+    static boolean leaderSettled(SingleTreeNode root, double horizon, double confidence) {
+        int player = root.decisionPlayer;
+        List<AbstractAction> visited = rootActions(root).stream().filter(a -> root.actionVisits(a) > 0).toList();
         if (visited.size() < 2)
             return true;
-        AbstractAction leader = highestValued(root, visited);
+        AbstractAction leader = rootStats(root).highestValued(visited);
         int totalVisits = visited.stream().mapToInt(root::actionVisits).sum();
+        // a z-test on the difference of the means, with the Sidak correction for the number of comparisons
         double z = Utils.standardZScore(1.0 - confidence, visited.size() - 1);
-        double leaderMean = meanValue(root, leader);
-        double leaderVariance = meanVariance(root, leader, horizon, totalVisits);
+        ActionStats leaderStats = root.getActionStats(leader);
+        double leaderVariance = meanVariance(leaderStats, player, horizon, totalVisits);
         for (AbstractAction action : visited) {
             if (action.equals(leader))
                 continue;
-            double gap = leaderMean - meanValue(root, action);
-            double se = Math.sqrt(leaderVariance + meanVariance(root, action, horizon, totalVisits));
+            ActionStats stats = root.getActionStats(action);
+            double gap = leaderStats.valueOf(player) - stats.valueOf(player);
+            double se = Math.sqrt(leaderVariance + meanVariance(stats, player, horizon, totalVisits));
+            // there may be no variance, for example between two actions with one visit each
             if (se == 0.0 ? gap <= 0.0 : gap < z * se)
                 return false;
         }
@@ -441,60 +379,64 @@ public class MCTSTimeManager {
     }
 
     /**
-     * The variance of the change in a visited action's mean after its share of horizon more iterations, which is
-     * s^2.r / (n.(n + r)) for r more visits. With an infinite horizon this is the variance of the mean, s^2 / n.
+     * The variance of the change in a visited action's mean after horizon more iterations. With an infinite horizon
+     * this is the variance of the mean.
      */
-    static double meanVariance(SingleTreeNode root, AbstractAction action, double horizon, int totalVisits) {
-        ActionStats stats = root.getActionStats(action);
+    static double meanVariance(ActionStats stats, int player, double horizon, int totalVisits) {
         int n = stats.nVisits;
-        double mean = stats.totValue[root.decisionPlayer] / n;
-        double variance = Math.max(0.0, stats.squaredTotValue[root.decisionPlayer] / n - mean * mean);
         if (Double.isInfinite(horizon))
-            return variance / n;
+            return stats.varianceOf(player) / n;
+        // the action gets r more visits if it keeps its share of them
         double r = horizon * n / totalVisits;
-        return variance * r / (n * (n + r));
+        return stats.varianceOf(player) * r / (n * (n + r));
     }
 
     /**
-     * Called at the end of each decision that was searched.
-     *
+     * Continues a search for factor times its planned budget while the condition holds, up to maxLoops times
+     */
+    private static class ExtensionRule {
+        final int maxLoops;
+        final double factor;
+        final Predicate<SingleTreeNode> condition;
+        int used;  // in the current (or last) decision
+
+        ExtensionRule(int maxLoops, double factor, Predicate<SingleTreeNode> condition) {
+            this.maxLoops = maxLoops;
+            this.factor = factor;
+            this.condition = condition;
+        }
+
+        boolean applies(SingleTreeNode root) {
+            return used < maxLoops && condition.test(root);
+        }
+    }
+
+    /**
      * @param searchMillis - the time spent in the search
      */
     public void endDecision(double searchMillis) {
         decisionsMade++;
-        if (gameTimer != null) {
-            double overhead = Math.max(0.0, gameTimer.elapsedMillis() - searchMillis);
-            overheadMillis = overheadMillis == 0.0 ? overhead : 0.8 * overheadMillis + 0.2 * overhead;
-        }
+        double overhead = Math.max(0.0, clock.elapsedMillis() - searchMillis);
+        overheadMillis = overheadMillis == 0.0 ? overhead : 0.8 * overheadMillis + 0.2 * overhead;
     }
 
     /**
      * @return the time allocated to the current round with roundAllocation (milliseconds), otherwise 0
      */
-    public long roundBudget() {
-        return params.roundAllocation ? roundBudget : 0;
+    public long plannedRoundMillis() {
+        return params.roundAllocation ? plannedRoundMillis : 0;
     }
 
-    /**
-     * @return the planned search time for the last decision in milliseconds,
-     * before any extension
-     */
-    public long plannedBudget() {
-        return plannedBudget;
+    public long plannedMillis() {
+        return plannedMillis;
     }
 
-    /**
-     * @return the game clock (in milliseconds) at the start of the last decision
-     */
-    public long clockAtStart() {
-        return clockAtStart;
+    public long remainingMillisAtStart() {
+        return remainingMillisAtStart;
     }
 
-    /**
-     * @return the number of extensions of the last search
-     */
-    public int extensions() {
-        return behindDone + unstableDone + closeDone;
+    public int extensionCount() {
+        return extensionRules.stream().mapToInt(rule -> rule.used).sum();
     }
 
     public boolean stoppedEarly() {

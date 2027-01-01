@@ -1,5 +1,7 @@
 package evaluation.metrics;
 
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
 import core.*;
 import core.actions.AbstractAction;
 import core.interfaces.IComponentContainer;
@@ -9,6 +11,9 @@ import evaluation.summarisers.TAGStatSummary;
 import evaluation.summarisers.TAGSummariser;
 import utilities.Pair;
 
+import java.io.File;
+import java.io.FileWriter;
+import java.io.IOException;
 import java.util.*;
 
 import static evaluation.metrics.Event.GameEvent.*;
@@ -199,6 +204,40 @@ public class GameMetrics implements IMetricsCollection {
         }
     }
 
+    /**
+     * Records the wall-clock time each agent took over each decision (one row per call to getAction()).
+     * Forced moves (only one action available, so the agent is not asked) are not recorded.
+     * Use with a ReportType of RawData/RawDataPerEvent, and group by PlayerName for per-agent statistics.
+     */
+    public static class AgentDecisionTime extends AbstractMetric {
+
+        @Override
+        public Map<String, Class<?>> getColumns(int nPlayersPerGame, Set<String> playerNames) {
+            return new HashMap<>() {{
+                put("PlayerIdx", Integer.class);
+                put("PlayerName", String.class);
+                put("Time (ms)", Double.class);
+                put("ActionSpace", Integer.class);
+            }};
+        }
+
+        @Override
+        protected boolean _run(MetricsGameListener listener, Event e, Map<String, Object> records) {
+            long nanos = listener.getGame().getLastDecisionTime(e.playerID);
+            if (nanos < 0) return false;  // forced move - the agent was not asked
+            records.put("PlayerIdx", e.playerID);
+            records.put("PlayerName", listener.getGame().getPlayers().get(e.playerID).toString());
+            records.put("Time (ms)", nanos / 1e6);
+            records.put("ActionSpace", e.actions == null ? -1 : e.actions.size());
+            return true;
+        }
+
+        @Override
+        public Set<IGameEvent> getDefaultEventTypes() {
+            return Collections.singleton(ACTION_CHOSEN);
+        }
+    }
+
     public static class OrdinalPosition extends AbstractMetric {
         @Override
         public Map<String, Class<?>> getColumns(int nPlayersPerGame, Set<String> playerNames) {
@@ -228,6 +267,27 @@ public class GameMetrics implements IMetricsCollection {
 
     }
 
+    /**
+     * The number of decisions (with more than one action) made by each player
+     *
+     * @param actionSpaceRecord the player and number of actions for each decision
+     */
+    private static void recordPlayerDecisions(List<Pair<Integer, Integer>> actionSpaceRecord, int nPlayers, Map<String, Object> records) {
+        int[] playerDecisions = new int[nPlayers];
+        for (Pair<Integer, Integer> record : actionSpaceRecord)
+            if (record.b > 1)
+                playerDecisions[record.a]++;
+        for (int p = 0; p < nPlayers; p++)
+            records.put("Decisions-P" + p, playerDecisions[p]);
+    }
+
+    private static Map<String, Class<?>> playerDecisionColumns(int nPlayers) {
+        Map<String, Class<?>> columns = new HashMap<>();
+        for (int p = 0; p < nPlayers; p++)
+            columns.put("Decisions-P" + p, Integer.class);
+        return columns;
+    }
+
     public static class Decisions extends AbstractMetric {
 
         @Override
@@ -236,9 +296,7 @@ public class GameMetrics implements IMetricsCollection {
             columns.put("ActionsPerTurn (Sum)", Integer.class);
             columns.put("Decisions", Integer.class);
             columns.put("DecisionPoints (Mean)", Double.class);
-            // decisions (with more than one action) made by each player
-            for (int p = 0; p < nPlayersPerGame; p++)
-                columns.put("Decisions-P" + p, Integer.class);
+            columns.putAll(playerDecisionColumns(nPlayersPerGame));
             return columns;
         }
 
@@ -257,12 +315,7 @@ public class GameMetrics implements IMetricsCollection {
             records.put("ActionsPerTurn (Sum)", listener.getGame().getNActionsPerTurn());
             records.put("Decisions", statsDecisions.n());
             records.put("DecisionPoints (Mean)", statsDecisions.n() * 1.0 / statsDecisionsAll.n());
-            int[] playerDecisions = new int[e.state.getNPlayers()];
-            for (Pair<Integer, Integer> record : actionSpaceRecord)
-                if (record.b > 1)
-                    playerDecisions[record.a]++;
-            for (int p = 0; p < playerDecisions.length; p++)
-                records.put("Decisions-P" + p, playerDecisions[p]);
+            recordPlayerDecisions(actionSpaceRecord, e.state.getNPlayers(), records);
             return true;
         }
 
@@ -274,8 +327,7 @@ public class GameMetrics implements IMetricsCollection {
 
     /**
      * The decisions (with more than one action) made by each player in the round just ended, and the number of rounds
-     * played so far. At GAME_OVER the round is the last one if it did not end with a ROUND_OVER (as when the game ends
-     * mid-round, or a game ends without ending its last round), and is empty otherwise.
+     * played so far
      */
     public static class RoundDecisions extends AbstractMetric {
         // where the current round starts in the game's record of action space sizes
@@ -283,9 +335,7 @@ public class GameMetrics implements IMetricsCollection {
 
         @Override
         public Map<String, Class<?>> getColumns(int nPlayersPerGame, Set<String> playerNames) {
-            Map<String, Class<?>> columns = new HashMap<>();
-            for (int p = 0; p < nPlayersPerGame; p++)
-                columns.put("Decisions-P" + p, Integer.class);
+            Map<String, Class<?>> columns = playerDecisionColumns(nPlayersPerGame);
             columns.put("Rounds", Integer.class);
             return columns;
         }
@@ -297,12 +347,8 @@ public class GameMetrics implements IMetricsCollection {
             // earlier ROUND_OVER in this game
             int round = e.state.getRoundCounter();
             int start = round == 0 ? 0 : roundStart;
-            int[] playerDecisions = new int[e.state.getNPlayers()];
-            for (Pair<Integer, Integer> record : actionSpaceRecord.subList(start, actionSpaceRecord.size()))
-                if (record.b > 1)
-                    playerDecisions[record.a]++;
-            for (int p = 0; p < playerDecisions.length; p++)
-                records.put("Decisions-P" + p, playerDecisions[p]);
+            recordPlayerDecisions(actionSpaceRecord.subList(start, actionSpaceRecord.size()), e.state.getNPlayers(), records);
+            // at GAME_OVER there are only decisions to record if the last round did not end with a ROUND_OVER
             boolean unfinishedRound = start < actionSpaceRecord.size();
             records.put("Rounds", e.type == ROUND_OVER || unfinishedRound ? round + 1 : round);
             roundStart = actionSpaceRecord.size();
@@ -460,6 +506,104 @@ public class GameMetrics implements IMetricsCollection {
                 put("PlayerIdx", String.class);
             }};
         }
+    }
+
+    public static class ScoresPerRound extends AbstractMetric {
+
+        ArrayList<Double> scoreArrayPerRound = new ArrayList<>();
+        @Override
+        protected boolean _run(MetricsGameListener listener, Event e, Map<String, Object> records) {
+            if (e.type == Event.GameEvent.ROUND_OVER) {
+                for (int i=0; i<e.state.getNPlayers(); i++) {
+                    scoreArrayPerRound.add(e.state.getGameScore(i));
+                }
+                return false;
+            }
+            if (e.type == Event.GameEvent.GAME_OVER) {
+                for (int i=0; i<e.state.getNPlayers(); i++) {
+                    scoreArrayPerRound.add(e.state.getGameScore(i));
+                }
+                String scoreArrayStr = scoreArrayPerRound.toString();
+                records.put("ScoresPerRound", scoreArrayStr);
+                return true;
+            }
+            return false;
+        }
+
+        @Override
+        public void notifyGameOver() {
+            super.notifyGameOver();
+            scoreArrayPerRound.clear();
+        }
+
+        @Override
+        public Set<IGameEvent> getDefaultEventTypes() {
+            return Set.of(Event.GameEvent.ROUND_OVER, Event.GameEvent.GAME_OVER);
+        }
+        @Override
+        public Map<String, Class<?>> getColumns(int nPlayersPerGame, Set<String> playerNames) {
+            Map<String, Class<?>> columns = new HashMap<>();
+            columns.put("ScoresPerRound", String.class);
+            return columns;
+        }
+    }
+
+    public static abstract class ActionsCount extends AbstractMetric {
+        // TODO let inheritor do proper initialization of actionsTracked somehow
+        protected Set<Class<?>> actionsTracked;
+        protected final HashMap<String, Integer> actionsCount = new HashMap<>();
+        @Override
+        protected final boolean _run(MetricsGameListener listener, Event e, Map<String, Object> records) {
+            if (e.type == Event.GameEvent.ACTION_CHOSEN) {
+                updateActionCount(e.action);
+                return false;
+            }
+            if (e.type == Event.GameEvent.GAME_OVER) {
+                return updateRecord(records);
+            }
+            return false;
+        }
+
+        protected void updateActionCount(AbstractAction a) {
+            if (actionsTracked.contains(a.getClass())) {
+                String actionName = a.getClass().getSimpleName();
+                actionsCount.put(actionName, actionsCount.getOrDefault(actionName, 0) + 1);
+            }
+        }
+
+        protected boolean updateRecord(Map<String, Object> records) {
+            for (Class<?> a : actionsTracked) {
+                String actionName = a.getSimpleName();
+                records.put(actionName, actionsCount.getOrDefault(actionName, 0));
+            }
+            return true;
+        }
+
+        @Override
+        public void notifyGameOver() {
+            super.notifyGameOver();
+            actionsCount.clear();
+        }
+
+        @Override
+        public Set<IGameEvent> getDefaultEventTypes() {
+            return Set.of(Event.GameEvent.ACTION_CHOSEN, Event.GameEvent.GAME_OVER);
+        }
+
+        @Override
+        public Map<String, Class<?>> getColumns(int nPlayersPerGame, Set<String> playerNames) {
+            if (actionsTracked == null) {
+                initializeActionsTracked();
+            }
+            Map<String, Class<?>> columns = new HashMap<>();
+            for (Class<?> a : actionsTracked) {
+                columns.put(a.getSimpleName(), Integer.class);
+            }
+            return columns;
+        }
+
+        // Initialize actionsTracked, have to implement this
+        protected abstract void initializeActionsTracked();
     }
 
     /**

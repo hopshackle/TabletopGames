@@ -7,7 +7,7 @@ import games.saboteur.components.PathCard;
 import utilities.Pair;
 
 import java.util.Arrays;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 
@@ -27,8 +27,8 @@ public class SaboteurGameParameters extends TunableParameters<SaboteurGameParame
     public int rockfallCardsInDeck = 3;
 
     //map combination of specific cards to number of cards in that deck
-    public Map<Pair<PathCard.PathCardType, boolean[]>, Integer> pathCardDeck = new HashMap<>();
-    public Map<Pair<ActionCard.ActionCardType, ActionCard.ToolCardType[]>, Integer> toolCards = new HashMap<>();
+    public Map<Pair<PathCard.PathCardType, boolean[]>, Integer> pathCardDeck = new LinkedHashMap<>();
+    public Map<Pair<ActionCard.ActionCardType, ActionCard.ToolCardType[]>, Integer> toolCards = new LinkedHashMap<>();
 
 
     //All RolesCards in a deck depending on number of players
@@ -67,17 +67,17 @@ public class SaboteurGameParameters extends TunableParameters<SaboteurGameParame
 
         pathCardDeck.put(new Pair<>(edge, new boolean[]{false, true, false, false}), 1);
         pathCardDeck.put(new Pair<>(edge, new boolean[]{false, false, true, false}), 1);
-        pathCardDeck.put(new Pair<>(edge, new boolean[]{true, true, false, false}), 1);
-        pathCardDeck.put(new Pair<>(edge, new boolean[]{false, false, true, true}), 1);
         pathCardDeck.put(new Pair<>(edge, new boolean[]{false, true, false, true}), 1);
+        pathCardDeck.put(new Pair<>(edge, new boolean[]{true, false, true, false}), 1);
+        pathCardDeck.put(new Pair<>(edge, new boolean[]{true, true, false, false}), 1);
         pathCardDeck.put(new Pair<>(edge, new boolean[]{false, true, true, false}), 1);
         pathCardDeck.put(new Pair<>(edge, new boolean[]{true, true, false, true}), 1);
         pathCardDeck.put(new Pair<>(edge, new boolean[]{true, false, true, true}), 1);
         pathCardDeck.put(new Pair<>(edge, new boolean[]{true, true, true, true}), 1);
 
-        pathCardDeck.put(new Pair<>(path, new boolean[]{true, true, false, false}), 4);
-        pathCardDeck.put(new Pair<>(path, new boolean[]{false, false, true, true}), 3);
         pathCardDeck.put(new Pair<>(path, new boolean[]{false, true, false, true}), 4);
+        pathCardDeck.put(new Pair<>(path, new boolean[]{true, false, true, false}), 3);
+        pathCardDeck.put(new Pair<>(path, new boolean[]{true, true, false, false}), 4);
         pathCardDeck.put(new Pair<>(path, new boolean[]{false, true, true, false}), 5);
         pathCardDeck.put(new Pair<>(path, new boolean[]{true, true, false, true}), 5);
         pathCardDeck.put(new Pair<>(path, new boolean[]{true, false, true, true}), 5);
@@ -95,6 +95,16 @@ public class SaboteurGameParameters extends TunableParameters<SaboteurGameParame
 
     }
 
+
+    public int boardWidth() {
+        // the start and the goals (goalSpacingX to its right), with horizontalPadding beyond each of them
+        return goalSpacingX + 2 + horizontalPadding * 2;
+    }
+
+    public int boardHeight() {
+        // the goals with goalSpacingY between them, and verticalPadding above and below
+        return (goalSpacingY + 1) * nGoals + verticalPadding * 2;
+    }
 
     @Override
     public void _reset() {
@@ -118,10 +128,10 @@ public class SaboteurGameParameters extends TunableParameters<SaboteurGameParame
         sgp.minersForPlayerCount = minersForPlayerCount.clone();
         sgp.goldSupply = goldSupply.clone();
         sgp.cardsPerPlayer = cardsPerPlayer.clone();
-        sgp.pathCardDeck = new HashMap<>();
+        sgp.pathCardDeck = new LinkedHashMap<>();
         for (Map.Entry<Pair<PathCard.PathCardType, boolean[]>, Integer> entry : pathCardDeck.entrySet())
             sgp.pathCardDeck.put(new Pair<>(entry.getKey().a, entry.getKey().b.clone()), entry.getValue());
-        sgp.toolCards = new HashMap<>();
+        sgp.toolCards = new LinkedHashMap<>();
         for (Map.Entry<Pair<ActionCard.ActionCardType, ActionCard.ToolCardType[]>, Integer> entry : toolCards.entrySet())
             sgp.toolCards.put(new Pair<>(entry.getKey().a, entry.getKey().b.clone()), entry.getValue());
         return sgp;
