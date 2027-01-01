@@ -6,8 +6,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.IntNode;
 import com.fasterxml.jackson.databind.node.TextNode;
 import core.AbstractGameState;
-import core.AbstractGameStateContainer;
-import evaluation.containers.GameStateContainerFactory;
+import core.AbstractGameStateRecord;
+import evaluation.records.GameStateRecordFactory;
 import org.apache.commons.lang3.NotImplementedException;
 import utilities.JsonUtilsJackson;
 
@@ -16,6 +16,31 @@ import java.io.IOException;
 import java.util.*;
 
 public class Tokenizer {
+
+    /**
+     * Keys whose values identify an object rather than describe it, besides those that {@link #isIdentityKey} finds
+     * by name: the owner ID that travels with a component ID, and Jackson object-identity ids.
+     */
+    public static final Set<String> IDENTITY_KEYS = Set.of("ownerId", "@id");
+
+    /**
+     * True for a key whose value identifies an object rather than describes it: a key in {@link #IDENTITY_KEYS}, or
+     * one ending in {@code ID} or {@code IDs}, the convention for fields holding component IDs ({@code componentID},
+     * {@code cardID}, {@code edgeIDs}) and the game's own {@code gameID}. Component IDs come from a counter shared by
+     * every game in the JVM, so they are never tokenized, wherever they appear: a bag pooled over many games would
+     * otherwise be dominated by IDs that no other game shares.
+     */
+    public static boolean isIdentityKey(String key) {
+        return IDENTITY_KEYS.contains(key) || key.endsWith("ID") || key.endsWith("IDs");
+    }
+
+    /** True if the token has an identity key as one of its path segments. */
+    public static boolean isIdentityToken(String token) {
+        for (String segment : token.split("[.\\[\\]]")) {
+            if (isIdentityKey(segment)) return true;
+        }
+        return false;
+    }
 
     /**
      * Tokenizes a JSON string using the default configuration.
@@ -49,13 +74,27 @@ public class Tokenizer {
         return tokenize(obj, "", true, "both", true, false, false, false, filterSet, whitelist);
     }
 
+    /**
+     * Tokenizes an object after the structuring pass ({@link JsonStructurer}), with the defaults of
+     * {@link #tokenize(Object)}: tokens name what a component is and who owns it rather than where it is kept.
+     */
+    public static Map<String, Integer> tokenizeStructured(Object obj, Set<String> filterSet, boolean whitelist) {
+        JsonNode tree = obj instanceof JsonNode node ? node : JsonUtilsJackson.toTree(obj);
+        return tokenize(JsonStructurer.structure(tree), "", true, "both", true, false, false, false, filterSet, whitelist);
+    }
+
+    /** Tokenizes a game state through its record after the structuring pass; see {@link JsonStructurer}. */
+    public static Map<String, Integer> tokenizeStructured(AbstractGameState gs, Set<String> filterSet, boolean whitelist) {
+        return tokenizeStructured(GameStateRecordFactory.createRecord(gs), filterSet, whitelist);
+    }
+
     public static Map<String, Integer> tokenize(AbstractGameState gs) {
-        AbstractGameStateContainer gsContainer = GameStateContainerFactory.createContainer(gs);
-        return Tokenizer.tokenize(gsContainer);
+        AbstractGameStateRecord gsRecord = GameStateRecordFactory.createRecord(gs);
+        return Tokenizer.tokenize(gsRecord);
     }
     public static Map<String, Integer> tokenize(AbstractGameState gs, Set<String> filterSet, boolean whitelist) {
-        AbstractGameStateContainer gsContainer = GameStateContainerFactory.createContainer(gs);
-        return Tokenizer.tokenize(gsContainer, filterSet, whitelist);
+        AbstractGameStateRecord gsRecord = GameStateRecordFactory.createRecord(gs);
+        return Tokenizer.tokenize(gsRecord, filterSet, whitelist);
     }
 
     /**
@@ -182,6 +221,7 @@ public class Tokenizer {
             int pairX = -99, pairY = -99;
             for (Map.Entry<String, JsonNode> e : collection.properties()) {
                 String key = e.getKey();
+                if (isIdentityKey(key)) continue;
                 String keyPrefix = prefix + "." + key;
                 JsonNode value = e.getValue();
                 if (isAtomic(value)) {
@@ -306,6 +346,7 @@ public class Tokenizer {
             try (FileReader reader = new FileReader(filePath)) {
                 Map<String, Integer> prototype = JsonUtilsJackson.mapper().readValue(reader, mapType);
                 if (prototype != null) {
+                    refuseIdentityTokens(prototype.keySet(), filePath);
                     prototypes.add(prototype);
                 } else {
                     System.err.println("Warning: prototype" + i + ".json was empty or invalid");
@@ -317,6 +358,25 @@ public class Tokenizer {
             }
         }
         return prototypes;
+    }
+
+    /**
+     * Loads a feature list (a JSON array of tokens, such as {@code features-top100.json}) to filter bags with.
+     *
+     * @throws IllegalArgumentException if the list holds an identity token (see {@link #IDENTITY_KEYS}): such a
+     *                                  list was ranked over component IDs and must be regenerated
+     */
+    public static List<String> loadFeatureList(String filePath) {
+        List<String> features = loadStringList(filePath);
+        refuseIdentityTokens(features, filePath);
+        return features;
+    }
+
+    private static void refuseIdentityTokens(Collection<String> tokens, String filePath) {
+        List<String> identity = tokens.stream().filter(Tokenizer::isIdentityToken).limit(5).toList();
+        if (!identity.isEmpty())
+            throw new IllegalArgumentException(filePath + " contains identity tokens such as " + identity
+                    + "; regenerate it from bags that exclude component IDs");
     }
 
     /**
